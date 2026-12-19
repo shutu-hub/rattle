@@ -1,0 +1,68 @@
+name: Verify indexing panic details
+on:
+  push:
+    branches: [ci/verify-index-panic-details]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  proofs-and-messages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Checkout the exact patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init checkout
+          git -C checkout fetch --depth=2 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git -C checkout checkout --detach FETCH_HEAD
+          test "$(git -C checkout rev-parse HEAD^)" = "6e4c936369114b0222ce0664e1e1d9d68eb8d883"
+          git -C checkout diff --exit-code HEAD^ HEAD -- rattle
+      - name: Install pinned Bazel and matching bootstrap compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch="$RUNNER_TEMP/rattle-tools"
+          mkdir -p "$scratch" checkout/rattle/build
+          curl -fsSL --retry 3 --output "$scratch/bazel" \
+            https://releases.bazel.build/9.3.1/release/bazel-9.3.1-linux-x86_64
+          printf '%s  %s\n' 7f775b54bbec487efaf0f49ccda1d2ed02cd34f582edfdd6aeeec76e39ef585c "$scratch/bazel" | sha256sum -c
+          chmod 0755 "$scratch/bazel"
+          url=https://github.com/mikamika06/rattleup/releases/download/rattle-3237c1496/rattle-x86_64-linux.tar.gz
+          if ! curl -fsSL --retry 2 --range 0-67108863 --max-filesize 67108864 --output "$scratch/compiler.tgz" "$url"; then
+            curl -fsSL --retry 3 --output "$scratch/compiler.tgz" "$url"
+            printf '%s  %s\n' fd8940895869c128ae6f43b01366ef292168f139a247633582601b729179fcca "$scratch/compiler.tgz" | sha256sum -c
+          fi
+          python3 - "$scratch/compiler.tgz" checkout/rattle/build/rattle <<'PY'
+          import hashlib
+          import shutil
+          import sys
+          import tarfile
+          from pathlib import Path
+
+          archive, output = map(Path, sys.argv[1:])
+          with tarfile.open(archive, "r|gz") as files:
+              for member in files:
+                  if member.name == "rattle-x86_64-linux/bin/rattle" and member.isfile():
+                      with files.extractfile(member) as source, output.open("wb") as destination:
+                          shutil.copyfileobj(source, destination, 1 << 20)
+                      break
+              else:
+                  raise SystemExit("missing compiler in bootstrap archive")
+          with output.open("rb") as compiler:
+              digest = hashlib.file_digest(compiler, "sha256").hexdigest()
+          if digest != "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0":
+              raise SystemExit(f"incorrect compiler digest: {digest}")
+          output.chmod(0o755)
+          PY
+          free -h
+          df -h "$RUNNER_TEMP"
+      - name: Verify the proofs and actual panic messages
+        shell: bash
+        working-directory: checkout/rattle
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/rattle-tools/bazel" --batch --host_jvm_args=-Xmx1024m test \
+            --noshow_progress --jobs=1 --test_output=errors \
+            //tests/dialect/messages:messages_test
