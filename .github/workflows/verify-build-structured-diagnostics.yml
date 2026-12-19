@@ -1,0 +1,135 @@
+name: Verify structured build diagnostics
+on:
+  push:
+    branches: [ci/verify-build-structured-diagnostics]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  rebuilt-compiler:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - name: Get source and pinned bootstrap compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init checkout
+          git -C checkout fetch --depth=2 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git -C checkout checkout --detach FETCH_HEAD
+          git -C checkout diff --exit-code HEAD^ HEAD -- rattle
+          scratch="$RUNNER_TEMP/rattle-tools"
+          mkdir -p "$scratch"
+          url=https://github.com/mikamika06/rattleup/releases/download/rattle-3237c1496/rattle-x86_64-linux.tar.gz
+          curl -fsSL --retry 3 --range 0-67108863 --max-filesize 67108864 --output "$scratch/compiler.tgz" "$url"
+          python3 - "$scratch/compiler.tgz" "$scratch/rattle" <<'PY'
+          import hashlib
+          import shutil
+          import sys
+          import tarfile
+          from pathlib import Path
+
+          archive, output = map(Path, sys.argv[1:])
+          with tarfile.open(archive, "r|gz") as files:
+              for member in files:
+                  if member.name == "rattle-x86_64-linux/bin/rattle" and member.isfile():
+                      with files.extractfile(member) as source, output.open("wb") as destination:
+                          shutil.copyfileobj(source, destination, 1 << 20)
+                      break
+              else:
+                  raise SystemExit("missing compiler in bootstrap archive")
+          with output.open("rb") as compiler:
+              digest = hashlib.file_digest(compiler, "sha256").hexdigest()
+          if digest != "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0":
+              raise SystemExit(f"incorrect compiler digest: {digest}")
+          output.chmod(0o755)
+          PY
+          free -h
+          df -h .
+      - name: Build a compiler with the patch using upstream bootstrap stages
+        shell: bash
+        working-directory: checkout/rattle
+        run: |
+          set -euo pipefail
+          (cd ../antt && rustup target add x86_64-unknown-linux-musl)
+          source bootstrap/steps.sh
+          mkdir -p build/stage1 build/stage2
+          export ANTT_CACHE_DIR="$PWD/build/stage1/antt-cache"
+          echo "Stage 0"
+          build_antt --config profile.release.lto=false --config profile.release.codegen-units=16
+          generate_sources
+          bootstrap/mounts/generate.sh
+          echo "Stage 1"
+          compile "$RUNNER_TEMP/rattle-tools/rattle" build/stage1 compiler/cli/bootstrap
+          link "$RUNNER_TEMP/rattle-tools/rattle" build/stage1 bootstrap
+          echo "Stage 2"
+          compile_with_prover build/stage1/bootstrap build/stage2
+          build_image
+          link build/stage1/bootstrap build/stage2 rattle --image "$image"
+      - name: Compare diagnostics with upstream and check the JSON schema
+        shell: bash
+        working-directory: checkout/rattle
+        run: |
+          python3 - "$RUNNER_TEMP/rattle-tools/rattle" "$PWD/build/stage2/rattle" "$PWD/library/core/src/lib.rt" <<'PY'
+          import json
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          baseline, candidate, core = sys.argv[1:]
+          with tempfile.TemporaryDirectory() as temp:
+              work = Path(temp)
+              output = work / "program"
+              args = ["build", "--threads", "1", "--unproved", "--crate-name", "fixture",
+                      "--output", str(output), "--library-crates", "core", f"core={core}"]
+              fixtures = {
+                  "parse.rs": ("fn main() -> u8 {\n    let value = ;\n    value\n}\n", "syntax"),
+                  'type".rs': ('fn main() -> u8 {\n    "text"\n}\n', "type"),
+                  "expanded.rs": ('macro_rules! result { () => { "λ" }; }\n'
+                                  "fn main() -> u8 {\n    result!()\n}\n", "type"),
+              }
+              def compile_with(program, source, emit_json=False):
+                  mode = ["--diagnostic-format", "json"] if emit_json else []
+                  return subprocess.run([program, *args, *mode, f"fixture={source},core"],
+                                        cwd=work, capture_output=True, check=False)
+
+              def original_range(location):
+                  source = (work / location["file"]).read_bytes()
+                  start, end = location["start_byte"], location["end_byte"]
+                  assert 0 <= start < end <= len(source), location
+                  return source[start:end].decode("utf-8")
+
+              for name, (source, kind) in fixtures.items():
+                  (work / name).write_text(source, encoding="utf-8")
+                  original = compile_with(baseline, name)
+                  plain = compile_with(candidate, name)
+                  structured = compile_with(candidate, name, True)
+                  assert plain.returncode == original.returncode == structured.returncode == 1, (original, plain, structured)
+                  assert plain.stderr == original.stderr == structured.stderr, (original, plain, structured)
+                  assert not plain.stdout
+                  report = json.loads(structured.stdout)
+                  assert report["version"] == 1 and report["error_count"] == 1, report
+                  diagnostic, = report["diagnostics"]
+                  assert diagnostic["severity"] == "error" and diagnostic["kind"] == kind, report
+                  assert diagnostic["message"] in structured.stderr.decode("utf-8"), report
+                  assert Path(diagnostic["location"]["file"]).name == name, report
+                  highlighted = original_range(diagnostic["location"])
+                  if name == "expanded.rs":
+                      frames = [original_range(location) for location in diagnostic["macro_expansion"]]
+                      assert any('"λ"' in frame for frame in frames) and "result!()" in highlighted, (frames, highlighted)
+                  else:
+                      assert not diagnostic["macro_expansion"], report
+                  print(name, "structured report and default text match")
+              for name in ("nonexistent.rs", "valid.rs"):
+                  if name == "valid.rs":
+                      (work / name).write_text("fn main() -> u8 { 0 }\n")
+                  outcome = compile_with(candidate, name, True)
+                  report = json.loads(outcome.stdout)
+                  if name == "valid.rs":
+                      assert outcome.returncode == 0 and report == {"version": 1, "error_count": 0, "diagnostics": []}, outcome
+                      assert subprocess.run([output], check=False).returncode == 0
+                  else:
+                      assert outcome.returncode == 1 and report["diagnostics"][0]["kind"] == "build", outcome
+                  print(name, "build report checked")
+          PY
